@@ -139,3 +139,35 @@ Testowanie funkcjonalności oraz zabezpieczeń.
 YappaToilet ma być nowoczesną i wygodną aplikacją internetową, która umożliwi kompleksowe zamawianie toalet, ich personalizację oraz organizację instalacji i remontów. Projekt ma połączyć kilka czynności w jednym systemie, dzięki czemu użytkownicy będą mogli załatwić wszystkie najważniejsze sprawy związane z zakupem i montażem toalety bez konieczności korzystania z wielu różnych usług.
 
 Moim celem jest stworzenie funkcjonalnej, przejrzystej i bezpiecznej aplikacji, która będzie łatwa w obsłudze i pozwoli użytkownikom zaoszczędzić czas.
+
+
+
+
+# YappaToilet
+
+Aplikacja webowa do konfigurowania i zamawiania toalet z rezerwacją terminu montażu (React + Vite, Node.js + Express, MySQL).
+
+## Uruchomienie
+
+1. Baza: `mysql -u root --default-character-set=utf8mb4 < server/schema.sql`
+   (przy istniejącej bazie z etapu III: `server/migrations/etap4.sql`)
+2. Serwer: skopiuj `server/.env.example` do `server/.env`, potem `cd server && npm install && npm start` (port 3001)
+3. Klient: `cd client && npm install && npm run dev` (port 5173)
+
+## Etap IV – rozbudowa procesu zamawiania
+
+| Funkcja | Endpoint |
+|---|---|
+| Zmiana terminu montażu (i remontu) | `PATCH /api/orders/:id/reschedule` |
+| Anulowanie zamówienia z powodem | `POST /api/orders/:id/cancel` |
+
+Reguły sprawdzane na serwerze:
+- termin można zmienić najwyżej 2 razy,
+- zmiana terminu i anulowanie najpóźniej 48 godzin przed montażem,
+- terminy montażu i remontu nie mogą się nakładać z cudzymi,
+- powód anulowania jest wymagany (5–200 znaków).
+
+Uprawnienia: tylko właściciel zamówienia lub admin (403), bez logowania 401.
+
+Testy API: `cd server && node tests/etap4-api.mjs` (przy działającym serwerze).
+

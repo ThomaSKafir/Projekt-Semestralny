@@ -403,6 +403,14 @@ function OrderForm({
                 ))}
             </select>
 
+            {order ? (
+                <p className="m">
+                    Termin montażu: {order.date}, {order.hour}:00
+                    {order.renovation && `, remont: ${order.rdate}`}.
+                    Termin zmienisz przyciskiem „Zmień termin” na liście zamówień.
+                </p>
+            ) : (
+                <>
             <label>Data montażu</label>
             <input
                 type="date"
@@ -441,6 +449,8 @@ function OrderForm({
                         value={formData.rdate || ''}
                         onChange={handleChange('rdate')}
                     />
+                </>
+            )}
                 </>
             )}
 
@@ -498,6 +508,7 @@ function OrderForm({
 function Orders({ config, onEdit }) {
     const [orders, setOrders] = useState(null);
     const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
 
     const loadOrders = async () => {
         try {
@@ -512,19 +523,10 @@ function Orders({ config, onEdit }) {
         loadOrders();
     }, []);
 
-    const handleCancel = async (orderId) => {
-        const confirmed = window.confirm(
-            `Anulować zamówienie #${orderId}?`
-        );
-
-        if (!confirmed) return;
-
-        try {
-            await api(`/orders/${orderId}`, 'DELETE');
-            await loadOrders();
-        } catch (error) {
-            setError(error.message);
-        }
+    const handleChanged = async (message) => {
+        setError('');
+        setNotice(message);
+        await loadOrders();
     };
 
     if (!orders) {
@@ -539,68 +541,233 @@ function Orders({ config, onEdit }) {
         <>
             <h2>Twoje zamówienia</h2>
 
+            {notice && <div className="ok">{notice}</div>}
             <div className="er">{error}</div>
 
             <div className="g">
-                {orders.map((order) => {
-                    const toilet = config.toilets.find(
-                        (item) => item.id === order.toilet_id
-                    );
-
-                    return (
-                        <div className="c" key={order.id}>
-                            <h3>
-                                #{order.id} {toilet?.name}
-                            </h3>
-
-                            <span className="tag">
-                                {ORDER_STATUSES[order.status]}
-                            </span>
-
-                            <p className="m">
-                                {order.color} · panel {order.panel}
-                                {order.extras.length > 0 &&
-                                    ' · ' + order.extras.join(', ')}
-                            </p>
-
-                            <p className="m">
-                                Montaż: {order.date}, {order.hour}:00
-
-                                {order.renovation && (
-                                    <>
-                                        <br />
-                                        Remont: {order.rdate}
-                                    </>
-                                )}
-
-                                <br />
-                                Adres: {order.street}, {order.zip} {order.city}
-                            </p>
-
-                            <div className="pr">
-                                {formatPrice(order.total)}
-                            </div>
-
-                            <div className="row">
-                                {order.status < 2 && (
-                                    <button onClick={() => onEdit(order)}>
-                                        Edytuj
-                                    </button>
-                                )}
-
-                                {order.status < 3 && (
-                                    <button
-                                        className="d"
-                                        onClick={() => handleCancel(order.id)}
-                                    >
-                                        Anuluj
-                                    </button>
-                                )}
-                            </div>
-                        </div>
-                    );
-                })}
+                {orders.map((order) => (
+                    <OrderCard
+                        key={order.id}
+                        order={order}
+                        config={config}
+                        onEdit={onEdit}
+                        onChanged={handleChanged}
+                        onClearNotice={() => setNotice('')}
+                    />
+                ))}
             </div>
         </>
+    );
+}
+
+// KARTA ZAMÓWIENIA (zmiana terminu i anulowanie)
+
+function OrderCard({ order, config, onEdit, onChanged, onClearNotice }) {
+    const [mode, setMode] = useState('view');
+    const [error, setError] = useState('');
+    const [reason, setReason] = useState('');
+    const [term, setTerm] = useState(null);
+
+    const toilet = config.toilets.find(
+        (item) => item.id === order.toilet_id
+    );
+
+    const isActive = order.status < 2;
+
+    const minimumDate = new Date(Date.now() + 86400000)
+        .toISOString()
+        .slice(0, 10);
+
+    const openReschedule = () => {
+        onClearNotice();
+        setError('');
+        setTerm({
+            date: order.date,
+            hour: order.hour,
+            renovation: order.renovation,
+            rdate: order.rdate || ''
+        });
+        setMode('reschedule');
+    };
+
+    const openCancel = () => {
+        onClearNotice();
+        setError('');
+        setReason('');
+        setMode('cancel');
+    };
+
+    const closePanel = () => {
+        setError('');
+        setMode('view');
+    };
+
+    const handleReschedule = async () => {
+        try {
+            await api(`/orders/${order.id}/reschedule`, 'PATCH', {
+                date: term.date,
+                hour: Number(term.hour),
+                renovation: term.renovation,
+                rdate: term.renovation ? term.rdate : null
+            });
+
+            setMode('view');
+            await onChanged(`Termin zamówienia #${order.id} został zmieniony.`);
+        } catch (error) {
+            setError(error.message);
+        }
+    };
+
+    const handleCancel = async () => {
+        try {
+            await api(`/orders/${order.id}/cancel`, 'POST', { reason });
+
+            setMode('view');
+            await onChanged(`Zamówienie #${order.id} zostało anulowane.`);
+        } catch (error) {
+            setError(error.message);
+        }
+    };
+
+    const updateTerm = (field) => (event) => {
+        const value = event.target.type === 'checkbox'
+            ? event.target.checked
+            : event.target.value;
+
+        setTerm((previous) => ({ ...previous, [field]: value }));
+    };
+
+    return (
+        <div className="c">
+            <h3>
+                #{order.id} {toilet?.name}
+            </h3>
+
+            <span className="tag">
+                {ORDER_STATUSES[order.status]}
+            </span>
+
+            <p className="m">
+                {order.color} · panel {order.panel}
+                {order.extras.length > 0 &&
+                    ' · ' + order.extras.join(', ')}
+            </p>
+
+            <p className="m">
+                Montaż: {order.date}, {order.hour}:00
+
+                {order.renovation && (
+                    <>
+                        <br />
+                        Remont: {order.rdate}
+                    </>
+                )}
+
+                <br />
+                Adres: {order.street}, {order.zip} {order.city}
+            </p>
+
+            {order.status !== 4 && (
+                <p className="m">
+                    Zmiany terminu: {order.reschedule_count}/{order.max_reschedules}
+                </p>
+            )}
+
+            {order.status === 4 && order.cancel_reason && (
+                <p className="m">Powód anulowania: {order.cancel_reason}</p>
+            )}
+
+            <div className="pr">
+                {formatPrice(order.total)}
+            </div>
+
+            {mode === 'view' && isActive && (
+                <div className="row">
+                    <button onClick={() => onEdit(order)}>
+                        Edytuj
+                    </button>
+
+                    <button onClick={openReschedule}>
+                        Zmień termin
+                    </button>
+
+                    <button className="d" onClick={openCancel}>
+                        Anuluj
+                    </button>
+                </div>
+            )}
+
+            {mode === 'reschedule' && term && (
+                <div className="panel">
+                    <label>Nowa data montażu</label>
+                    <input
+                        type="date"
+                        min={minimumDate}
+                        value={term.date}
+                        onChange={updateTerm('date')}
+                    />
+
+                    <label>Godzina</label>
+                    <select value={term.hour} onChange={updateTerm('hour')}>
+                        {config.hours.map((hour) => (
+                            <option key={hour} value={hour}>
+                                {hour}:00
+                            </option>
+                        ))}
+                    </select>
+
+                    <label className="k">
+                        <input
+                            type="checkbox"
+                            checked={term.renovation}
+                            onChange={updateTerm('renovation')}
+                        />
+                        Remont ubikacji (+{formatPrice(config.ren)})
+                    </label>
+
+                    {term.renovation && (
+                        <>
+                            <label>Data remontu (cały dzień)</label>
+                            <input
+                                type="date"
+                                min={minimumDate}
+                                value={term.rdate}
+                                onChange={updateTerm('rdate')}
+                            />
+                        </>
+                    )}
+
+                    <div className="er">{error}</div>
+
+                    <div className="row">
+                        <button className="p" onClick={handleReschedule}>
+                            Zapisz termin
+                        </button>
+                        <button onClick={closePanel}>Wróć</button>
+                    </div>
+                </div>
+            )}
+
+            {mode === 'cancel' && (
+                <div className="panel">
+                    <label>Powód anulowania</label>
+                    <input
+                        maxLength={200}
+                        placeholder="np. zmiana planów"
+                        value={reason}
+                        onChange={(event) => setReason(event.target.value)}
+                    />
+
+                    <div className="er">{error}</div>
+
+                    <div className="row">
+                        <button className="d" onClick={handleCancel}>
+                            Anuluj zamówienie
+                        </button>
+                        <button onClick={closePanel}>Wróć</button>
+                    </div>
+                </div>
+            )}
+        </div>
     );
 }

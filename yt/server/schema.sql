@@ -56,6 +56,12 @@ CREATE TABLE orders (
 
     confirm_token CHAR(48) NULL,
 
+    reschedule_count TINYINT NOT NULL DEFAULT 0
+        COMMENT 'ile razy zmieniono termin (limit w serwerze)',
+
+    cancel_reason VARCHAR(200) NULL,
+    cancelled_at DATETIME NULL,
+
     created DATETIME DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT fk_orders_users

@@ -72,6 +72,10 @@ const AVAILABLE_HOURS = [8, 10, 12, 14, 16];
 
 const MAX_ACTIVE_ORDERS = 3;
 
+// reguly etapu IV
+const MAX_RESCHEDULES = 2;
+const MIN_HOURS_BEFORE_INSTALL = 48;
+
 const ORDER_STATUS = {
     WAITING: 0,
     CONFIRMED: 1,
@@ -593,7 +597,11 @@ const formatOrder = (order) => ({
     city: order.city,
 
     total: order.total,
-    status: order.status
+    status: order.status,
+
+    reschedule_count: order.reschedule_count,
+    max_reschedules: MAX_RESCHEDULES,
+    cancel_reason: order.cancel_reason
 });
 
 // pobieranie zamowien
@@ -742,23 +750,43 @@ app.post(
     })
 );
 
-// sprawdzenie wlasciciela zamowienia
+// sprawdzenie uprawnien do zamowienia (wlasciciel lub admin)
 
-async function findUserOrder(req) {
+async function findOrderForUser(req) {
     const [[order]] = await db.query(
         'SELECT * FROM orders WHERE id = ?',
         [Number(req.params.id)]
     );
 
     if (!order) {
-        return null;
+        return { error: 'Nie znaleziono zamówienia.', status: 404 };
     }
 
     const isOwner = order.user_id === req.user.id;
     const isAdmin = req.user.role === 'admin';
 
-    return isOwner || isAdmin ? order : null;
+    if (!isOwner && !isAdmin) {
+        return {
+            error: 'Nie masz uprawnień do tego zamówienia.',
+            status: 403
+        };
+    }
+
+    return { order };
 }
+
+// ile godzin zostalo do montazu
+
+const hoursUntilInstall = (order) => {
+    const hour = String(order.install_hour).padStart(2, '0');
+    const installAt = new Date(`${order.install_date}T${hour}:00:00`);
+
+    return (installAt.getTime() - Date.now()) / 3600000;
+};
+
+const parseExtras = (extras) => {
+    return typeof extras === 'string' ? JSON.parse(extras) : extras;
+};
 
 // edycja zamowienia
 
@@ -766,11 +794,13 @@ app.put(
     '/api/orders/:id',
     authenticate,
     wrap(async (req, res) => {
-        const existingOrder = await findUserOrder(req);
+        const found = await findOrderForUser(req);
 
-        if (!existingOrder) {
-            return bad(res, 'Nie znaleziono zamówienia.', 404);
+        if (found.error) {
+            return bad(res, found.error, found.status);
         }
+
+        const existingOrder = found.order;
 
         if (existingOrder.status >= ORDER_STATUS.IN_PROGRESS) {
             return bad(
@@ -780,9 +810,14 @@ app.put(
             );
         }
 
+        // termin i remont zmienia sie tylko przez /reschedule (z regulami)
         const order = await validateOrder({
             ...req.body,
-            toilet_id: existingOrder.toilet_id
+            toilet_id: existingOrder.toilet_id,
+            date: existingOrder.install_date,
+            hour: existingOrder.install_hour,
+            renovation: Boolean(existingOrder.renovation),
+            rdate: existingOrder.renovation_date
         });
 
         if (typeof order === 'string') {
@@ -850,22 +885,197 @@ app.put(
     })
 );
 
-//anulowanie zamowienia
+// FUNKCJA 1: zmiana terminu montazu (i remontu)
 
-app.delete(
-    '/api/orders/:id',
+app.patch(
+    '/api/orders/:id/reschedule',
     authenticate,
     wrap(async (req, res) => {
-        const order = await findUserOrder(req);
+        const found = await findOrderForUser(req);
 
-        if (!order) {
-            return bad(res, 'Nie znaleziono zamówienia.', 404);
+        if (found.error) {
+            return bad(res, found.error, found.status);
         }
 
-        if (order.status >= ORDER_STATUS.COMPLETED) {
+        const existing = found.order;
+
+        if (existing.status === ORDER_STATUS.CANCELLED) {
             return bad(
                 res,
-                'Zamówienia nie można anulować.',
+                'Zamówienie zostało anulowane – nie można zmienić terminu.',
+                409
+            );
+        }
+
+        if (existing.status >= ORDER_STATUS.IN_PROGRESS) {
+            return bad(
+                res,
+                'Zamówienie jest w realizacji lub zrealizowane – nie można zmienić terminu.',
+                409
+            );
+        }
+
+        if (existing.reschedule_count >= MAX_RESCHEDULES) {
+            return bad(
+                res,
+                `Wykorzystano limit zmian terminu (${MAX_RESCHEDULES}).`,
+                409
+            );
+        }
+
+        if (hoursUntilInstall(existing) < MIN_HOURS_BEFORE_INSTALL) {
+            return bad(
+                res,
+                `Termin można zmienić najpóźniej ${MIN_HOURS_BEFORE_INSTALL} godzin przed montażem.`,
+                409
+            );
+        }
+
+        const order = await validateOrder({
+            toilet_id: existing.toilet_id,
+            color: existing.color,
+            extras: parseExtras(existing.extras),
+            panel: existing.panel,
+            street: existing.street,
+            zip: existing.zip,
+            city: existing.city,
+
+            date: req.body?.date,
+            hour: req.body?.hour,
+            renovation: req.body?.renovation,
+            rdate: req.body?.rdate
+        });
+
+        if (typeof order === 'string') {
+            return bad(res, order);
+        }
+
+        const sameTerm =
+            order.date === existing.install_date &&
+            order.hour === existing.install_hour &&
+            order.renovation === Boolean(existing.renovation) &&
+            (order.rdate || null) === (existing.renovation_date || null);
+
+        if (sameTerm) {
+            return bad(res, 'Nowy termin jest taki sam jak obecny.');
+        }
+
+        const connection = await db.getConnection();
+
+        try {
+            await connection.beginTransaction();
+
+            // blokada wiersza - chroni limit zmian przed rownoleglymi zapytaniami
+            const [[locked]] = await connection.query(
+                'SELECT status, reschedule_count FROM orders WHERE id = ? FOR UPDATE',
+                [existing.id]
+            );
+
+            if (
+                locked.status >= ORDER_STATUS.IN_PROGRESS ||
+                locked.reschedule_count >= MAX_RESCHEDULES
+            ) {
+                await connection.rollback();
+
+                return bad(
+                    res,
+                    'Zamówienie zostało w międzyczasie zmienione. Odśwież stronę.',
+                    409
+                );
+            }
+
+            const reservationError = await reserveSlot(
+                connection,
+                existing.id,
+                order
+            );
+
+            if (reservationError) {
+                // rollback cofa tez usuniecie starych slotow
+                await connection.rollback();
+
+                return bad(res, reservationError, 409);
+            }
+
+            await connection.query(
+                `UPDATE orders
+                 SET install_date = ?,
+                     install_hour = ?,
+                     renovation = ?,
+                     renovation_date = ?,
+                     total = ?,
+                     reschedule_count = reschedule_count + 1
+                 WHERE id = ?`,
+                [
+                    order.date,
+                    order.hour,
+                    order.renovation,
+                    order.rdate,
+                    order.total,
+                    existing.id
+                ]
+            );
+
+            await connection.commit();
+
+            const [[updated]] = await db.query(
+                'SELECT * FROM orders WHERE id = ?',
+                [existing.id]
+            );
+
+            res.json({ ok: 1, order: formatOrder(updated) });
+
+        } catch (error) {
+            await connection.rollback();
+
+            if (error.code === 'ER_DUP_ENTRY') {
+                return bad(res, 'Termin zajęty.', 409);
+            }
+
+            throw error;
+
+        } finally {
+            connection.release();
+        }
+    })
+);
+
+// FUNKCJA 2: anulowanie zamowienia z podaniem powodu
+
+app.post(
+    '/api/orders/:id/cancel',
+    authenticate,
+    wrap(async (req, res) => {
+        const found = await findOrderForUser(req);
+
+        if (found.error) {
+            return bad(res, found.error, found.status);
+        }
+
+        const existing = found.order;
+
+        if (existing.status === ORDER_STATUS.CANCELLED) {
+            return bad(res, 'Zamówienie jest już anulowane.', 409);
+        }
+
+        if (existing.status >= ORDER_STATUS.IN_PROGRESS) {
+            return bad(
+                res,
+                'Zamówienia w realizacji lub zrealizowanego nie można anulować.',
+                409
+            );
+        }
+
+        const reason = String(req.body?.reason || '').trim();
+
+        if (reason.length < 5 || reason.length > 200) {
+            return bad(res, 'Podaj powód anulowania (5–200 znaków).');
+        }
+
+        if (hoursUntilInstall(existing) < MIN_HOURS_BEFORE_INSTALL) {
+            return bad(
+                res,
+                `Zamówienie można anulować najpóźniej ${MIN_HOURS_BEFORE_INSTALL} godzin przed montażem.`,
                 409
             );
         }
@@ -875,16 +1085,35 @@ app.delete(
         try {
             await connection.beginTransaction();
 
-            await connection.query(
-                `UPDATE orders
-                 SET status = ?
-                 WHERE id = ?`,
-                [ORDER_STATUS.CANCELLED, order.id]
+            const [[locked]] = await connection.query(
+                'SELECT status FROM orders WHERE id = ? FOR UPDATE',
+                [existing.id]
             );
 
+            if (locked.status >= ORDER_STATUS.IN_PROGRESS) {
+                await connection.rollback();
+
+                return bad(
+                    res,
+                    'Zamówienie zostało w międzyczasie zmienione. Odśwież stronę.',
+                    409
+                );
+            }
+
+            await connection.query(
+                `UPDATE orders
+                 SET status = ?,
+                     cancel_reason = ?,
+                     cancelled_at = NOW(),
+                     confirm_token = NULL
+                 WHERE id = ?`,
+                [ORDER_STATUS.CANCELLED, reason, existing.id]
+            );
+
+            // zwolnienie terminow
             await connection.query(
                 'DELETE FROM slots WHERE order_id = ?',
-                [order.id]
+                [existing.id]
             );
 
             await connection.commit();
